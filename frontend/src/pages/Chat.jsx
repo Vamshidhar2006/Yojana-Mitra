@@ -1,283 +1,174 @@
 import { useState } from "react";
 import axios from "axios";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import API_BASE_URL from "../services/api";
 
 function Chat() {
-
     const [question, setQuestion] = useState("");
     const [messages, setMessages] = useState([]);
     const [loading, setLoading] = useState(false);
-
-    // Language belongs only to the chatbot
     const [language, setLanguage] = useState("English");
 
-
-    function handleLanguageChange(event) {
-        setLanguage(event.target.value);
-    }
-
-
     async function handleSubmit(event) {
-
         event.preventDefault();
-
-        if (!question.trim() || loading) {
-            return;
-        }
 
         const userQuestion = question.trim();
 
+        if (!userQuestion || loading) return;
 
-        // Add user message
-        setMessages((previousMessages) => [
-            ...previousMessages,
-            {
-                type: "user",
-                text: userQuestion
-            }
+        setMessages((prev) => [
+            ...prev,
+            { type: "user", text: userQuestion },
         ]);
-
 
         setQuestion("");
         setLoading(true);
 
-
         try {
-
-            const savedProfile =
-                localStorage.getItem("yojanaProfile");
-
+            const savedProfile = localStorage.getItem("yojanaProfile");
 
             if (!savedProfile) {
-
-                setMessages((previousMessages) => [
-                    ...previousMessages,
+                setMessages((prev) => [
+                    ...prev,
                     {
                         type: "assistant",
-                        text:
-                            "Please set up your profile first so I can give you personalized government scheme information."
-                    }
+                        text: "Please set up your profile first to receive personalized government scheme information.",
+                    },
                 ]);
-
-                setLoading(false);
-
                 return;
             }
 
-
-            const profile =
-                JSON.parse(savedProfile);
-
-
-            // Local backend uses port 8000.
-            // Render uses the same host, so no separate URL is needed there.
-            const apiBaseUrl = API_BASE_URL;
-            
-
+            const profile = JSON.parse(savedProfile);
 
             const response = await axios.post(
-                `${apiBaseUrl}/api/ask`,
+                `${API_BASE_URL}/api/ask`,
                 {
                     profile: profile,
                     question: userQuestion,
-                    language: language
+                    language: language,
                 },
                 {
-                    timeout: 120000
+                    timeout: 120000,
                 }
             );
 
+            const answer = response.data?.answer;
 
-            setMessages((previousMessages) => [
-                ...previousMessages,
+            setMessages((prev) => [
+                ...prev,
                 {
                     type: "assistant",
-                    text: response.data.answer
-                }
+                    text:
+                        typeof answer === "string" && answer.trim()
+                            ? answer
+                            : "Sorry, no answer was returned. Please try again.",
+                },
             ]);
-
         } catch (error) {
+            console.error("Yojana Mitra error:", error);
 
-            console.error(
-                "Error asking Yojana Mitra:",
-                error
-            );
-
-
-            let errorMessage =
-                "Sorry, I couldn't get an answer right now. Please try again.";
-
+            let message =
+                "Sorry, I couldn't get an answer. Please try again.";
 
             if (error.code === "ECONNABORTED") {
-
-                errorMessage =
-                    "The request is taking too long. Please try again in a moment.";
-
+                message = "The request timed out. Please try again.";
+            } else if (error.response) {
+                console.error(
+                    "Backend error:",
+                    error.response.status,
+                    error.response.data
+                );
             }
 
-
-            setMessages((previousMessages) => [
-                ...previousMessages,
-                {
-                    type: "assistant",
-                    text: errorMessage
-                }
+            setMessages((prev) => [
+                ...prev,
+                { type: "assistant", text: message },
             ]);
-
         } finally {
-
             setLoading(false);
-
         }
     }
 
-
     return (
-
         <div className="chat-page">
-
-
             <div className="chat-heading">
-
-                <p className="small-title">
-                    YOJANA MITRA ASSISTANT
-                </p>
-
-                <h1>
-                    Ask Yojana Mitra
-                </h1>
-
+                <p className="small-title">YOJANA MITRA ASSISTANT</p>
+                <h1>Ask Yojana Mitra</h1>
                 <p>
-                    Ask about government schemes,
-                    eligibility, benefits and applications.
+                    Ask about government schemes, eligibility, benefits
+                    and applications.
                 </p>
-
             </div>
 
-
             <div className="chat-box">
-
-
-                {/* Language selector only inside chatbot */}
-
                 <div className="chat-language">
-
                     <label htmlFor="chat-language">
                         Response Language
                     </label>
 
-
                     <select
                         id="chat-language"
                         value={language}
-                        onChange={handleLanguageChange}
+                        onChange={(event) =>
+                            setLanguage(event.target.value)
+                        }
                     >
-
-                        <option value="English">
-                            English
-                        </option>
-
-                        <option value="Hindi">
-                            Hindi
-                        </option>
-
-                        <option value="Telugu">
-                            Telugu
-                        </option>
-
-                        <option value="Tamil">
-                            Tamil
-                        </option>
-
-                        <option value="Kannada">
-                            Kannada
-                        </option>
-
-                        <option value="Malayalam">
-                            Malayalam
-                        </option>
-
-                        <option value="Marathi">
-                            Marathi
-                        </option>
-
-                        <option value="Gujarati">
-                            Gujarati
-                        </option>
-
-                        <option value="Bengali">
-                            Bengali
-                        </option>
-
-                        <option value="Odia">
-                            Odia
-                        </option>
-
+                        <option value="English">English</option>
+                        <option value="Hindi">Hindi</option>
+                        <option value="Telugu">Telugu</option>
+                        <option value="Tamil">Tamil</option>
+                        <option value="Kannada">Kannada</option>
+                        <option value="Malayalam">Malayalam</option>
+                        <option value="Marathi">Marathi</option>
+                        <option value="Gujarati">Gujarati</option>
+                        <option value="Bengali">Bengali</option>
+                        <option value="Odia">Odia</option>
                     </select>
-
                 </div>
 
-
                 <div className="messages">
-
-
                     {messages.length === 0 && (
-
                         <div className="welcome-message">
-
-                            <h3>
-                                How can I help you?
-                            </h3>
-
+                            <h3>How can I help you?</h3>
                             <p>
-                                Ask about government
-                                schemes, eligibility,
+                                Ask about government schemes, eligibility,
                                 benefits or applications.
                             </p>
-
                             <p>
-                                Response language:{" "}
-                                <strong>
-                                    {language}
-                                </strong>
+                                Response language: <strong>{language}</strong>
                             </p>
-
                         </div>
-
                     )}
 
-
-                    {messages.map(
-                        (message, index) => (
-
-                            <div
-                                key={index}
-                                className={`message ${message.type}`}
-                            >
-                                {message.text}
-                            </div>
-
-                        )
-                    )}
-
+                    {messages.map((message, index) => (
+                        <div
+                            key={index}
+                            className={`message ${message.type}`}
+                        >
+                            {message.type === "assistant" ? (
+                                <ReactMarkdown
+                                    remarkPlugins={[remarkGfm]}
+                                >
+                                    {message.text || ""}
+                                </ReactMarkdown>
+                            ) : (
+                                message.text
+                            )}
+                        </div>
+                    ))}
 
                     {loading && (
-
                         <div className="message assistant">
                             Yojana Mitra is thinking...
                         </div>
-
                     )}
-
                 </div>
-
 
                 <form
                     className="chat-input"
                     onSubmit={handleSubmit}
                 >
-
-
                     <input
                         type="text"
                         value={question}
@@ -288,25 +179,16 @@ function Chat() {
                         disabled={loading}
                     />
 
-
                     <button
                         type="submit"
-                        disabled={loading}
+                        disabled={loading || !question.trim()}
                     >
-                        {loading ? "..." : "Send"}
+                        {loading ? "Sending..." : "Send"}
                     </button>
-
-
                 </form>
-
-
             </div>
-
-
         </div>
-
     );
 }
-
 
 export default Chat;

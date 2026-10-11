@@ -1,256 +1,468 @@
-import pandas as pd
-from pathlib import Path
+
+"""
+Eligibility checking for Yojana Mitra.
+
+Rules:
+- Exclude a scheme only when the available data establishes a mismatch.
+- Missing or ambiguous eligibility information is "unknown".
+- Beneficiary types must not be confused with occupations.
+- Eligibility decisions are separate from semantic relevance ranking.
+"""
+
+from functools import lru_cache
+
+from backend.rag.data import load_master
+from backend.rag.vocab import (
+    norm,
+    split_multi,
+    canonical_state,
+    canonical_user_occupation,
+    occupation_status,
+    state_status,
+)
 
 
-BASE_DIR = Path(__file__).resolve().parents[2]
-CSV_PATH = BASE_DIR / "data" / "csv" / "yojana_mitra_master.csv"
-
-df = pd.read_csv(CSV_PATH)
-
+# ---------------------------------------------------------------------
+# General helpers
+# ---------------------------------------------------------------------
 
 def clean(value):
-    if value is None or pd.isna(value):
-        return None
-
-    value = str(value).strip().lower()
-
-    if value in ["", "nan", "none", "null"]:
-        return None
-
-    return value
+    """Convert a value to normalized text."""
+    return norm(value)
 
 
 def split_values(value):
-    value = clean(value)
+    """Split a multi-value field into normalized, non-empty values."""
+    return [
+        clean(item)
+        for item in split_multi(value)
+        if clean(item)
+    ]
 
+
+def _number(value):
+    """Parse a numeric value, returning None when it is unavailable."""
     if value is None:
-        return []
-
-    value = (
-        value.replace("[", "")
-        .replace("]", "")
-        .replace("'", "")
-        .replace('"', "")
-        .replace(",", ";")
-        .replace("|", ";")
-        .replace("/", ";")
-    )
-
-    return [x.strip() for x in value.split(";") if x.strip()]
-
-
-def check_age(user_age, min_age, max_age):
-
-    if user_age is None:
-        return "unknown"
+        return None
 
     try:
-        user_age = float(user_age)
+        text = str(value).strip()
+        if not text:
+            return None
 
-        min_age = clean(min_age)
-        max_age = clean(max_age)
+        text = text.replace(",", "").replace("₹", "").replace("Rs.", "")
+        text = text.replace("rs.", "").strip()
 
-        if min_age is not None and user_age < float(min_age):
-            return "not_eligible"
+        result = float(text)
 
-        if max_age is not None and user_age > float(max_age):
-            return "not_eligible"
+        if result != result or result in (float("inf"), float("-inf")):
+            return None
 
-        return "eligible"
+        return result
 
-    except (ValueError, TypeError):
-        return "unknown"
-
-
-def check_income(user_income, income_limit):
-
-    if user_income is None:
-        return "unknown"
-
-    income_limit = clean(income_limit)
-
-    if income_limit is None:
-        return "unknown"
-
-    try:
-        user_income = float(user_income)
-        income_limit = float(income_limit)
-
-        if user_income <= income_limit:
-            return "eligible"
-
-        return "not_eligible"
-
-    except (ValueError, TypeError):
-        return "unknown"
+    except (TypeError, ValueError):
+        return None
 
 
-def check_category(user_value, scheme_value):
+def _first_value(profile, *keys):
+    """Return the first populated value from a profile dictionary."""
+    for key in keys:
+        value = profile.get(key)
 
-    user_value = clean(user_value)
-    scheme_values = split_values(scheme_value)
+        if value is not None and str(value).strip():
+            return value
 
-    if user_value is None:
-        return "unknown"
+    return None
 
-    # No restriction recorded
-    if not scheme_values:
-        return "unknown"
 
-    # General unrestricted values
-    unrestricted = {
-        "all",
-        "all india",
-        "india",
-        "national",
-        "nationwide",
-        "any",
-        "anyone"
+def _find_column(df, *names):
+    """Find a dataset column using case-insensitive normalized names."""
+    lookup = {
+        clean(column).replace(" ", "_"): column
+        for column in df.columns
     }
 
-    if any(value in unrestricted for value in scheme_values):
-        return "eligible"
+    for name in names:
+        key = clean(name).replace(" ", "_")
 
-    # Direct match
-    if user_value in scheme_values:
-        return "eligible"
+        if key in lookup:
+            return lookup[key]
 
-    return "not_eligible"
+    return None
+
+
+# ---------------------------------------------------------------------
+# Age
+# ---------------------------------------------------------------------
+
+def check_age(user_age, scheme_min_age=None, scheme_max_age=None):
+    """Return eligible, not_eligible, or unknown for age."""
+    age = _number(user_age)
+    minimum = _number(scheme_min_age)
+    maximum = _number(scheme_max_age)
+
+    if age is None:
+        return "unknown"
+
+    if minimum is not None and age < minimum:
+        return "not_eligible"
+
+    if maximum is not None and age > maximum:
+        return "not_eligible"
+
+    if minimum is None and maximum is None:
+        return "unknown"
+
+    return "eligible"
+
+
+# ---------------------------------------------------------------------
+# Income
+# ---------------------------------------------------------------------
+
+def check_income(user_income, scheme_max_income=None, scheme_min_income=None):
+    """Check income limits when numeric thresholds are available."""
+    income = _number(user_income)
+    minimum = _number(scheme_min_income)
+    maximum = _number(scheme_max_income)
+
+    if income is None:
+        return "unknown"
+
+    if minimum is not None and income < minimum:
+        return "not_eligible"
+
+    if maximum is not None and income > maximum:
+        return "not_eligible"
+
+    if minimum is None and maximum is None:
+        return "unknown"
+
+    return "eligible"
+
+
+# ---------------------------------------------------------------------
+# Social category
+# ---------------------------------------------------------------------
+
+_CATEGORY_ALIASES = {
+    "general": "general",
+    "gen": "general",
+    "unreserved": "general",
+    "open": "general",
+    "sc": "sc",
+    "scheduled caste": "sc",
+    "st": "st",
+    "scheduled tribe": "st",
+    "obc": "obc",
+    "other backward classes": "obc",
+    "other backward class": "obc",
+    "ews": "ews",
+    "economically weaker section": "ews",
+}
+
+
+def _canonical_category(value):
+    text = clean(value)
+
+    if not text:
+        return None
+
+    return _CATEGORY_ALIASES.get(text)
+
+
+def check_category(
+    user_value,
+    scheme_value=None,
+    scheme_name="",
+    eligibility_text="",
+):
+    """
+    Check category only when the scheme explicitly identifies a
+    recognized category restriction.
+
+    Scheme names and eligibility text are fallback evidence when
+    structured category metadata is missing.
+    """
+    user_category = _canonical_category(user_value)
+
+    if user_category is None:
+        return "unknown"
+
+    scheme_category = _canonical_category(scheme_value)
+
+    if scheme_category is not None:
+        return (
+            "eligible"
+            if user_category == scheme_category
+            else "not_eligible"
+        )
+
+    # Fall back only to clear, explicit category-specific wording.
+    text = clean(f"{scheme_name} {eligibility_text}")
+
+    explicit_categories = {
+        "sc": [
+            "scheduled caste",
+            "scheduled castes",
+            "sc students",
+        ],
+        "st": [
+            "scheduled tribe",
+            "scheduled tribes",
+            "st students",
+        ],
+        "obc": [
+            "other backward class",
+            "other backward classes",
+            "obc students",
+        ],
+        "ews": [
+            "economically weaker section",
+            "ews students",
+        ],
+    }
+
+    for category, phrases in explicit_categories.items():
+        if any(phrase in text for phrase in phrases):
+            return (
+                "eligible"
+                if user_category == category
+                else "not_eligible"
+            )
+
+    return "unknown"
+
+
+# ---------------------------------------------------------------------
+# Gender
+# ---------------------------------------------------------------------
+
+def _canonical_gender(value):
+    text = clean(value)
+
+    aliases = {
+        "male": "male",
+        "man": "male",
+        "men": "male",
+        "female": "female",
+        "woman": "female",
+        "women": "female",
+        "transgender": "transgender",
+        "third gender": "transgender",
+    }
+
+    return aliases.get(text)
+
+
+def check_gender(user_gender, scheme_gender=None):
+    """Check gender restrictions when explicitly specified."""
+    user = _canonical_gender(user_gender)
+
+    if user is None:
+        return "unknown"
+
+    text = clean(scheme_gender)
+
+    if not text or text in {"all", "any", "all genders", "both"}:
+        return "unknown" if not text else "eligible"
+
+    scheme = _canonical_gender(scheme_gender)
+
+    if scheme is None:
+        # A restriction mentioning only one clearly recognized gender
+        # may be checked. Ambiguous text remains unknown.
+        for gender in ("male", "female", "transgender"):
+            if gender in text.split():
+                scheme = gender
+                break
+
+    if scheme is None:
+        return "unknown"
+
+    return "eligible" if user == scheme else "not_eligible"
+
+
+# ---------------------------------------------------------------------
+# Occupation and state
+# ---------------------------------------------------------------------
+
+def check_occupation(user_occupation, scheme_occupation):
+    """Use the shared vocabulary rules for occupation matching."""
+    return occupation_status(user_occupation, scheme_occupation)
 
 
 def check_state(user_state, scheme_state):
+    """Use the shared vocabulary rules for state matching."""
+    return state_status(user_state, scheme_state)
 
-    user_state = clean(user_state)
 
-    if user_state is None:
-        return "unknown"
+# ---------------------------------------------------------------------
+# Scheme eligibility
+# ---------------------------------------------------------------------
 
-    scheme_values = split_values(scheme_state)
+def check_scheme(profile, scheme):
+    """
+    Evaluate a profile against one scheme dictionary.
 
-    if not scheme_values:
-        return "unknown"
+    Returns a dictionary containing individual checks and an overall
+    status: eligible, not_eligible, or unknown.
+    """
+    profile = profile or {}
+    scheme = scheme or {}
 
-    unrestricted = {
-        "all",
-        "all india",
-        "india",
-        "national",
-        "nationwide"
+    scheme_name = _first_value(
+        scheme,
+        "scheme_name",
+        "name",
+        "title",
+    ) or ""
+
+    eligibility_text = _first_value(
+        scheme,
+        "eligibility",
+        "eligibility_criteria",
+        "scheme_description",
+        "description",
+    ) or ""
+
+    min_age = _first_value(
+        scheme,
+        "min_age",
+        "minimum_age",
+        "age_min",
+    )
+
+    max_age = _first_value(
+        scheme,
+        "max_age",
+        "maximum_age",
+        "age_max",
+    )
+
+    min_income = _first_value(
+        scheme,
+        "min_income",
+        "minimum_income",
+        "income_min",
+    )
+
+    max_income = _first_value(
+        scheme,
+        "max_income",
+        "maximum_income",
+        "income_max",
+    )
+
+    occupation = _first_value(
+        scheme,
+        "occupation",
+        "occupation_type",
+        "target_occupation",
+    )
+
+    state = _first_value(
+        scheme,
+        "state",
+        "states",
+        "state_name",
+    )
+
+    category = _first_value(
+        scheme,
+        "social_category",
+        "category",
+        "caste_category",
+    )
+
+    gender = _first_value(
+        scheme,
+        "gender",
+        "target_gender",
+    )
+
+    checks = {
+        "age": check_age(
+            profile.get("age"),
+            min_age,
+            max_age,
+        ),
+        "income": check_income(
+            profile.get("income"),
+            max_income,
+            min_income,
+        ),
+        "state": check_state(
+            profile.get("state"),
+            state,
+        ),
+        "occupation": check_occupation(
+            profile.get("occupation"),
+            occupation,
+        ),
+        "gender": check_gender(
+            profile.get("gender"),
+            gender,
+        ),
+        "social_category": check_category(
+            profile.get("social_category"),
+            category,
+            scheme_name=scheme_name,
+            eligibility_text=eligibility_text,
+        ),
     }
 
-    if any(value in unrestricted for value in scheme_values):
-        return "eligible"
-
-    if user_state in scheme_values:
-        return "eligible"
-
-    return "not_eligible"
-
-
-def check_scheme(user_profile, scheme):
-
-    checks = {}
-
-    checks["age"] = check_age(
-        user_profile.get("age"),
-        scheme.get("min_age"),
-        scheme.get("max_age")
-    )
-
-    checks["income"] = check_income(
-        user_profile.get("income"),
-        scheme.get("income_limit")
-    )
-
-    checks["state"] = check_state(
-        user_profile.get("state"),
-        scheme.get("state")
-    )
-
-    checks["occupation"] = check_category(
-        user_profile.get("occupation"),
-        scheme.get("occupation")
-    )
-
-    checks["gender"] = check_category(
-        user_profile.get("gender"),
-        scheme.get("gender")
-    )
-
-    checks["social_category"] = check_category(
-        user_profile.get("social_category"),
-        scheme.get("social_category")
-    )
-
-    # Explicit contradiction = exclude
     if "not_eligible" in checks.values():
-        status = "not_eligible"
-
-    # No contradiction, but some information is missing
-    elif "unknown" in checks.values():
-        status = "unknown"
-
+        overall = "not_eligible"
+    elif all(value == "eligible" for value in checks.values()):
+        overall = "eligible"
     else:
-        status = "eligible"
+        overall = "unknown"
 
+    
     return {
-        "status": status,
-        "checks": checks
-    }
+    "scheme_name": scheme_name,
+    "checks": checks,
+    "overall": overall,
+    "status": overall,
+    
+}
 
 
-def get_candidate_schemes(user_profile):
+# ---------------------------------------------------------------------
+# Candidate scheme retrieval
+# ---------------------------------------------------------------------
 
+@lru_cache(maxsize=1)
+def _scheme_records():
+    """Cache the master dataset as dictionaries for eligibility checks."""
+    df = load_master()
+    return df.fillna("").to_dict(orient="records")
+
+
+def get_candidate_schemes(profile):
+    """
+    Return schemes without confirmed eligibility contradictions.
+
+    Unknown criteria do not automatically exclude a scheme. This
+    function does not rank schemes by semantic relevance; retrieval
+    ranking is handled separately.
+    """
+    profile = profile or {}
     candidates = []
 
-    for _, row in df.iterrows():
+    for scheme in _scheme_records():
+        result = check_scheme(profile, scheme)
 
-        scheme = row.to_dict()
+        if result["overall"] == "not_eligible":
+            continue
 
-        result = check_scheme(user_profile, scheme)
-
-        if result["status"] != "not_eligible":
-
-            candidates.append({
-                "scheme_id": scheme.get("scheme_id"),
-                "scheme_name": scheme.get("scheme_name"),
-                "state": scheme.get("state"),
-                "category": scheme.get("category"),
-                "eligibility_status": result["status"],
-                "checks": result["checks"],
-                "official_source_url": scheme.get("official_source_url")
-            })
+        candidates.append(scheme)
 
     return candidates
 
 
-if __name__ == "__main__":
-
-    user_profile = {
-        "age": 21,
-        "state": "Telangana",
-        "occupation": "Student",
-        "income": 300000,
-        "gender": "Male",
-        "social_category": "General"
-    }
-
-    candidates = get_candidate_schemes(user_profile)
-
-    print("\nPersonalized scheme filtering")
-    print("-" * 60)
-
-    print("User profile:")
-    print(user_profile)
-
-    print("\nCandidate schemes:", len(candidates))
-
-    print("\nFirst 10 candidates:")
-
-    for scheme in candidates[:10]:
-
-        print("\nScheme:", scheme["scheme_name"])
-        print("State:", scheme["state"])
-        print("Category:", scheme["category"])
-        print("Status:", scheme["eligibility_status"])
-        print("Checks:", scheme["checks"])
+def clear_eligibility_cache():
+    """Clear cached scheme records after an intentional dataset update."""
+    _scheme_records.cache_clear()
+    load_master.cache_clear()

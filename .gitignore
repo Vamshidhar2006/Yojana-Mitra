@@ -2,3 +2,20 @@ data/chroma/
 api/.env
 __pycache__/
 *.pyc
+
+# Dependencies and generated files
+node_modules/
+frontend/dist/
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Secrets and local databases
+api/.env
+data/chroma/
+
+# Local backups and patch files
+*.bak
+*.patch
+*.zip

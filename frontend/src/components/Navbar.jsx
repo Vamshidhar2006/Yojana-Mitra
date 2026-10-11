@@ -55,12 +55,6 @@ function Navbar() {
                     Ask Yojana Mitra
                 </Link>
 
-                <Link
-                    to="/yojana-lm-chat"
-                    onClick={closeMenu}
-                >
-                    Ask YojanaLM
-                </Link>
 
                 <Link
                     to="/my-schemes"
